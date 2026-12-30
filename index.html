@@ -30,6 +30,7 @@ const statusText = {booked:'Забронирована', cancelled:'Отмене
 let page = 1;
 let statusFilter = '';
 let selectedService = 1;
+let selectedSpecialist = '', scheduleFrom = '', scheduleTo = '';
 const percent = n => (100*n).toLocaleString('ru-RU',{maximumFractionDigits:1}) + '%';
 
 function el(tag, value) {
@@ -106,15 +107,29 @@ async function showDetail(id) {
 }
 async function showBooking() {
   const services = await api('/services');
-  const slots = await api('/slots?service_id='+selectedService);
+  const query = new URLSearchParams({service_id:selectedService});
+  if (selectedSpecialist) query.set('specialist_id',selectedSpecialist);
+  if (scheduleFrom) query.set('from',scheduleFrom);
+  if (scheduleTo) query.set('to',scheduleTo);
+  const slots = await api('/slots?'+query);
   screen('booking','Свободные слоты');
   const select=el('select');
   select.setAttribute('aria-label','Услуга');
   for (const s of services) { const item=el('option',s.name+' · '+s.minutes+' мин'); item.value=s.id; select.append(item); }
   select.value=selectedService;
   select.onchange=()=>run(()=>{selectedService=Number(select.value);return showBooking();});
-  view.append(select);
-  table(['Специалист','Начало','Окончание','Действие'],slots.map(s=>[s.specialist,s.starts_at,s.ends_at,
+  const form=el('form');
+  const specialist=el('input'), start=el('input'), end=el('input');
+  specialist.type='number';specialist.min=1;specialist.value=selectedSpecialist;
+  start.type=end.type='date';start.value=scheduleFrom;end.value=scheduleTo;
+  const specLabel=el('label','Специалист № '), startLabel=el('label','С '), endLabel=el('label','До ');
+  specLabel.append(specialist);startLabel.append(start);endLabel.append(end);
+  const apply=el('button','Показать');apply.type='submit';
+  form.append(select,specLabel,startLabel,endLabel,apply);
+  form.onsubmit=event=>{event.preventDefault();selectedSpecialist=specialist.value;
+    scheduleFrom=start.value;scheduleTo=end.value;run(showBooking);};
+  view.append(form);
+  table(['Слот','Специалист','Начало','Окончание','Действие'],slots.map(s=>[s.id,s.specialist,s.starts_at,s.ends_at,
     button('Записаться',async()=>{const a=await api('/appointments',{slot_id:s.id,service_id:selectedService});await showDetail(a.id);})]));
 }
 let from='2026-11-18',to='2027-01-01';

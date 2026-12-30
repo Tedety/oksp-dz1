@@ -8,16 +8,21 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from time import perf_counter
+from threading import RLock
+from contextlib import nullcontext
 from urllib.parse import parse_qs, urlsplit
 
 import psycopg
 from psycopg.rows import dict_row
 
 ROOT = Path(__file__).resolve().parent
-DSN = os.getenv("DATABASE_URL", "postgresql://postgres:course@127.0.0.1:55433/stanislav_tedety")
+DSN = os.getenv("DATABASE_URL", "postgresql://postgres@127.0.0.1:5432/stanislav_tedety")
 OPTIONS = "-c search_path=stanislav_tedety"
 USER = os.getenv("APP_USER", "demo")
 PASSWORD = os.getenv("APP_PASSWORD", "demo")
+SCHEDULE_CACHE = {}
+SCHEDULE_LOCK = RLock()
+CACHE_ENABLED = os.getenv("CACHE_ENABLED", "1") == "1"
 
 
 class InvalidRequest(Exception):
@@ -111,22 +116,44 @@ def dispatch(db, method, path, parameters, body):
         rows = db.query(DETAIL + where + " ORDER BY a.id DESC LIMIT %s OFFSET %s",
                         *args, size, (page - 1) * size)
         return 200, {"items": rows, "total": total, "page": page, "size": size}
+    if method == "GET" and path == "/api/cache" and os.getenv("CACHE_INSPECT") == "1":
+        with SCHEDULE_LOCK:
+            return 200, [{"service_id": key[0], "specialist_id": key[1],
+                          "from": key[2], "to": key[3], "slots": rows}
+                         for key, rows in SCHEDULE_CACHE.items()]
     if method == "GET" and path == "/api/slots":
         service_id = number(parameters.get("service_id"), "service_id")
+        specialist = number(parameters["specialist_id"], "specialist_id") if "specialist_id" in parameters else None
+        start = datetime.fromisoformat(parameters["from"]) if "from" in parameters else None
+        end = datetime.fromisoformat(parameters["to"]) if "to" in parameters else None
+        if (start and start.tzinfo) or (end and end.tzinfo) or (start and end and start >= end):
+            raise InvalidRequest(422, "Укажите корректный период")
+        key = (service_id, specialist, start, end)
+        if CACHE_ENABLED and key in SCHEDULE_CACHE:
+            return 200, SCHEDULE_CACHE[key]
         if not db.query("SELECT id FROM services WHERE id=%s", service_id):
             raise InvalidRequest(404, "Услуга не найдена")
-        return 200, db.query("""
+        rows = db.query("""
             SELECT t.id, p.name AS specialist, t.starts_at, t.ends_at
             FROM slots t JOIN specialists p ON p.id=t.specialist_id
             JOIN services s ON s.id=%s
+            LEFT JOIN LATERAL (
+                SELECT 1 AS occupied FROM slots b JOIN appointments a ON a.slot_id=b.id
+                WHERE a.status='booked' AND b.specialist_id=t.specialist_id
+                  AND b.starts_at<t.ends_at AND b.ends_at>t.starts_at LIMIT 1
+            ) busy ON true
             WHERE t.ends_at-t.starts_at >= make_interval(mins => s.minutes)
-              AND NOT EXISTS (
-                 SELECT 1 FROM appointments a JOIN slots b ON b.id=a.slot_id
-                 WHERE a.status='booked' AND b.specialist_id=t.specialist_id
-                   AND b.starts_at<t.ends_at AND b.ends_at>t.starts_at
-              )
+              AND busy.occupied IS NULL
+              AND (%s::int IS NULL OR t.specialist_id=%s)
+              AND (%s::timestamp IS NULL OR t.starts_at >= %s)
+              AND (%s::timestamp IS NULL OR t.starts_at < %s)
             ORDER BY t.starts_at, t.id LIMIT 50
-        """, service_id)
+        """, service_id, specialist, specialist, start, start, end, end)
+        if CACHE_ENABLED:
+            if len(SCHEDULE_CACHE) >= 256:
+                SCHEDULE_CACHE.clear()
+            SCHEDULE_CACHE[key] = rows
+        return 200, rows
     if method == "GET" and path == "/api/summary":
         try:
             start = datetime.fromisoformat(parameters.get("from", "2026-01-01"))
@@ -200,9 +227,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(body, dict):
                     raise InvalidRequest(422, "Ожидается JSON-объект")
             parameters = {key: values[-1] for key, values in parse_qs(url.query).items()}
-            with psycopg.connect(DSN, options=OPTIONS, row_factory=dict_row) as connection:
-                db = Database(connection)
-                status, result = dispatch(db, self.command, url.path, parameters, body)
+            is_write = self.command == "POST"
+            is_schedule = self.command == "GET" and url.path == "/api/slots"
+            with SCHEDULE_LOCK if (is_schedule or is_write) else nullcontext():
+                with psycopg.connect(DSN, options=OPTIONS, row_factory=dict_row) as connection:
+                    db = Database(connection)
+                    status, result = dispatch(db, self.command, url.path, parameters, body)
+                if is_write and status < 400:
+                    SCHEDULE_CACHE.clear()
         except (ValueError, UnicodeError):
             status, result = 422, {"error": "Некорректные данные"}
         except InvalidRequest as exc:
